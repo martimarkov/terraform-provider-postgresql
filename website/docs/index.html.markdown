@@ -40,6 +40,7 @@ provider "postgresql" {
     cert = "/path/to/public-certificate.pem"
     key  = "/path/to/private-key.pem"
   }
+}
 ```
 
 Configuring multiple servers can be done by specifying the alias option.
@@ -70,20 +71,87 @@ resource "postgresql_database" "my_db2" {
 }
 ```
 
-Configure access via jumphost can be configured.
+### Jumphost (SSH tunnel)
 
-Example for settings like `ssh -L localhost:15432:postgres_server_ip:5432 tunnel@jump.example.com`. Expecting ssh-agent in place.
+Access via an SSH jumphost can be configured. Example for settings like `ssh -L localhost:15432:postgres_server_ip:5432 tunnel@jump.example.com` (ssh-agent can be used, or set `private_key`):
 
 ```hcl
 provider "postgresql" {
-  host          = "postgres_server_ip"
-  username      = "postgres_user"
-  password      = "postgres_password"
+  host     = "postgres_server_ip"
+  username = "postgres_user"
+  password = "postgres_password"
 
   jumphost {
     host = "jump.example.com"
     user = "tunnel"
   }
+}
+```
+
+## Injecting Credentials
+There are several methods of providing credentials to the provider without hardcoding them.
+
+### Environment Variables
+Provider settings can be specified via environment variables as follows:
+
+```shell
+export PGHOST=localhost
+export PGPORT=5432
+export PGUSER=postgres
+export PGPASSWORD=postgres
+```
+
+### Terraform Variables
+Input variables can be used in provider configuration. These variables can be initialised in your Terraform code, via a [variable file](https://developer.hashicorp.com/terraform/language/values/variables#variable-definitions-tfvars-files), via [`TF_VAR_` environment variables](https://developer.hashicorp.com/terraform/language/values/variables#environment-variables) or any other method that Terraform allows.
+
+For example:
+```hcl
+variable "host" {
+  default = "localhost"
+}
+
+variable "password" {
+  default = "adm"
+}
+
+variable "port" {
+  default = 55432
+}
+
+provider "postgresql" {
+  host     = var.host
+  port     = var.port
+  password = var.password
+  sslmode  = "disable"
+}
+
+resource postgresql_database "test" {
+  name = "test"
+}
+```
+
+You could set the `host` variable by setting the environment variable `TF_VAR_host`.
+
+### Data Sources and Resources
+Credentials can be referenced via Terraform data sources, or resource attributes. This is useful for getting values from a secrets store such as AWS Secrets Manager.
+
+Resource attributes may only be referenced in provider config where the value is available in the resource definition; per [Terraform docs](https://developer.hashicorp.com/terraform/language/providers/configuration#provider-configuration-1):
+
+> you can safely reference input variables, but not attributes exported by resources (with an exception for resource arguments that are specified directly in the configuration).
+
+For example:
+
+```hcl
+data "aws_secretsmanager_secret" "postgres_password" {
+  name = "postgres_password"
+}
+data "aws_secretsmanager_secret_version" "postgres_password" {
+  secret_id = data.aws_secretsmanager_secret.postgres_password.id
+}
+
+provider "postgresql" {
+   [...]
+   password = jsondecode(data.aws_secretsmanager_secret_version.postgres_password.secret_string)["password"]
 }
 ```
 
@@ -102,10 +170,10 @@ The following arguments are supported:
 * `password` - (Optional) Password for the server connection.
 * `database_username` - (Optional) Username of the user in the database if different than connection username (See [user name maps](https://www.postgresql.org/docs/current/auth-username-maps.html)).
 * `superuser` - (Optional) Should be set to `false` if the user to connect is not a PostgreSQL superuser (as is the case in AWS RDS or GCP SQL).
-*                          In this case, some features might be disabled (e.g.: Refreshing state password from database).
+  In this case, some features might be disabled (e.g.: Refreshing state password from database).
 * `sslmode` - (Optional) Set the priority for an SSL connection to the server.
   Valid values for `sslmode` are (note: `prefer` is not supported by Go's
-  [`lib/pq`][libpq])):
+  [`lib/pq`][libpq]):
     * disable - No SSL
     * require - Always SSL (the default, also skip verification)
     * verify-ca - Always SSL (verify that the certificate presented by the server was signed by a trusted CA)
@@ -115,6 +183,7 @@ The following arguments are supported:
 * `clientcert` - (Optional) - Configure the SSL client certificate.
   * `cert` - (Required) - The SSL client certificate file path. The file must contain PEM encoded data.
   * `key` - (Required) - The SSL client certificate private key file path. The file must contain PEM encoded data.
+  * `sslinline` - (Optional) - If set to `true`, arguments accept inline ssl cert and key rather than a filename. Defaults to `false`.
 * `sslrootcert` - (Optional) - The SSL server root certificate file path. The file must contain PEM encoded data.
 * `connect_timeout` - (Optional) Maximum wait for connection, in seconds. The
   default is `180s`.  Zero or not specified means wait indefinitely.
@@ -127,12 +196,19 @@ The following arguments are supported:
   Version](https://www.postgresql.org/support/versioning/) or `current`.  Once a
   connection has been established, Terraform will fingerprint the actual
   version.  Default: `9.0.0`.
-* `jumphost` - (Optional) Jumphost configuration
+* `jumphost` - (Optional) Jumphost (SSH tunnel) configuration
   * `host` - Jumphost hostname, turns on jumphost usage.
   * `user` - (Optional) Jumphost remote user. Default: `root`.
   * `port` - (Optional) Jumphost remote port. Default: `22`.
   * `local_port` - (Optional) Local port of tunnel for connection. Default: `15432`.
-  * `private_key` - (Optional) Users ssh private key for tunnel connection. Default: `""`.
+  * `private_key` - (Optional) SSH private key for tunnel connection. Default: `""`.
+* `aws_rds_iam_auth` - (Optional) If set to `true`, call the AWS RDS API to grab a temporary password, using AWS Credentials
+  from the environment (or the given profile, see `aws_rds_iam_profile`)
+* `aws_rds_iam_profile` - (Optional) The AWS IAM Profile to use while using AWS RDS IAM Auth.
+* `aws_rds_iam_region` - (Optional) The AWS region to use while using AWS RDS IAM Auth.
+* `aws_rds_iam_provider_role_arn` - (Optional) AWS IAM role to assume while using AWS RDS IAM Auth.
+* `azure_identity_auth` - (Optional) If set to `true`, call the Azure OAuth token endpoint for temporary token
+* `azure_tenant_id` - (Optional) (Required if `azure_identity_auth` is `true`) Azure tenant ID [read more](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/data-sources/client_config.html)
 
 ## GoCloud
 
@@ -162,7 +238,28 @@ To enable GoCloud for GCP SQL, set `scheme` to `gcppostgres` and `host` to the c
 For GCP, GoCloud also requires the `GOOGLE_APPLICATION_CREDENTIALS` environment variable to be set to the service account credentials file.
 These credentials can be created here: https://console.cloud.google.com/iam-admin/serviceaccounts
 
-See also: https://cloud.google.com/docs/authentication/production
+In addition, the provider supports service account impersonation with the `gcp_iam_impersonate_service_account` option. You must ensure:
+
+- The IAM database user has sufficient permissions to connect to the database, e.g., `roles/cloudsql.instanceUser`
+- The principal (IAM user or IAM service account) behind the `GOOGLE_APPLICATION_CREDENTIALS` has sufficient permissions to impersonate the provided service account. Learn more from [roles for service account authentication](https://cloud.google.com/iam/docs/service-account-permissions).
+
+```hcl
+provider "postgresql" {
+  scheme   = "gcppostgres"
+  host     = "test-project/europe-west3/test-instance"
+  port     = 5432
+
+  username                            = "service_account_id@$project_id.iam"
+  gcp_iam_impersonate_service_account = "service_account_id@$project_id.iam.gserviceaccount.com"
+
+  superuser = false
+}
+```
+
+See also: 
+
+- https://cloud.google.com/docs/authentication/production
+- https://cloud.google.com/sql/docs/postgres/iam-logins
 
 ---
 **Note**
@@ -214,6 +311,45 @@ provider "postgresql" {
 
 resource postgresql_database "test_db" {
   name = "test_db"
+}
+```
+
+### Azure
+
+To enable [passwordless authentication](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/how-to-configure-sign-in-azure-ad-authentication) with MS Azure set `azure_identity_auth` to `true` and provide `azure_tenant_id`
+
+```hcl
+data "azurerm_client_config" "current" {
+}
+
+# https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/postgresql_flexible_server
+resource "azurerm_postgresql_flexible_server" "pgsql" {
+  # ...
+  authentication {
+    active_directory_auth_enabled = true
+    password_auth_enabled         = false
+    tenant_id                     = data.azurerm_client_config.current.tenant_id
+  }
+}
+
+# https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/postgresql_flexible_server_active_directory_administrator
+resource "azurerm_postgresql_flexible_server_active_directory_administrator" "administrators" {
+  object_id           = "00000000-0000-0000-0000-000000000000"
+  principal_name      = "Azure AD Admin Group"
+  principal_type      = "Group"
+  resource_group_name = var.rg_name
+  server_name         = azurerm_postgresql_flexible_server.pgsql.name
+  tenant_id           = data.azurerm_client_config.current.tenant_id
+}
+
+provider "postgresql" {
+  host                = azurerm_postgresql_flexible_server.pgsql.fqdn
+  port                = 5432
+  database            = "postgres"
+  username            = azurerm_postgresql_flexible_server_active_directory_administrator.administrators.principal_name
+  sslmode             = "require"
+  azure_identity_auth = true
+  azure_tenant_id     = data.azurerm_client_config.current.tenant_id
 }
 ```
 

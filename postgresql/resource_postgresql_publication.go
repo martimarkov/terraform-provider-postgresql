@@ -19,7 +19,7 @@ const (
 	pubTablesAttr                  = "tables"
 	pubDropCascadeAttr             = "drop_cascade"
 	pubPublishAttr                 = "publish_param"
-	pubPublisViaPartitionRoothAttr = "publish_via_partition_root_param"
+	pubPublishViaPartitionRootAttr = "publish_via_partition_root_param"
 )
 
 func resourcePostgreSQLPublication() *schema.Resource {
@@ -56,7 +56,7 @@ func resourcePostgreSQLPublication() *schema.Resource {
 				ValidateFunc: validation.StringIsNotEmpty,
 			},
 			pubTablesAttr: {
-				Type:          schema.TypeList,
+				Type:          schema.TypeSet,
 				Optional:      true,
 				Computed:      true,
 				ForceNew:      false,
@@ -79,7 +79,7 @@ func resourcePostgreSQLPublication() *schema.Resource {
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "Sets which DML operations will be published",
 			},
-			pubPublisViaPartitionRoothAttr: {
+			pubPublishViaPartitionRootAttr: {
 				Type:        schema.TypeBool,
 				Optional:    true,
 				ForceNew:    false,
@@ -128,7 +128,7 @@ func resourcePostgreSQLPublicationUpdate(db *DBConnection, d *schema.ResourceDat
 	}
 
 	if err = txn.Commit(); err != nil {
-		return fmt.Errorf("Error updating publication: %w", err)
+		return fmt.Errorf("error updating publication: %w", err)
 	}
 	return resourcePostgreSQLPublicationReadImpl(db, d)
 }
@@ -143,7 +143,7 @@ func setPubName(txn *sql.Tx, d *schema.ResourceData) error {
 	database := d.Get(pubDatabaseAttr).(string)
 	sql := fmt.Sprintf("ALTER PUBLICATION %s RENAME TO %s", pq.QuoteIdentifier(o), pq.QuoteIdentifier(n))
 	if _, err := txn.Exec(sql); err != nil {
-		return fmt.Errorf("Error updating publication name: %w", err)
+		return fmt.Errorf("error updating publication name: %w", err)
 	}
 	d.SetId(generatePublicationID(d, database))
 	return nil
@@ -160,7 +160,7 @@ func setPubOwner(txn *sql.Tx, d *schema.ResourceData) error {
 
 	sql := fmt.Sprintf("ALTER PUBLICATION %s OWNER TO %s", pubName, n)
 	if _, err := txn.Exec(sql); err != nil {
-		return fmt.Errorf("Error updating publication owner: %w", err)
+		return fmt.Errorf("error updating publication owner: %w", err)
 	}
 	return nil
 }
@@ -174,8 +174,8 @@ func setPubTables(txn *sql.Tx, d *schema.ResourceData) error {
 	pubName := d.Get(pubNameAttr).(string)
 
 	oraw, nraw := d.GetChange(pubTablesAttr)
-	oldList := oraw.([]interface{})
-	newList := nraw.([]interface{})
+	oldList := oraw.(*schema.Set).List()
+	newList := nraw.(*schema.Set).List()
 	if elem, ok := isUniqueArr(newList); !ok {
 		return fmt.Errorf("'%s' is duplicated for attribute `%s`", elem.(string), pubTablesAttr)
 	}
@@ -183,12 +183,12 @@ func setPubTables(txn *sql.Tx, d *schema.ResourceData) error {
 	added := arrayDifference(newList, oldList)
 
 	for _, p := range added {
-		query := fmt.Sprintf("ALTER PUBLICATION %s ADD TABLE %s", pubName, p.(string))
+		query := fmt.Sprintf("ALTER PUBLICATION %s ADD TABLE %s", pubName, quoteTableName(p.(string)))
 		queries = append(queries, query)
 	}
 
 	for _, p := range dropped {
-		query := fmt.Sprintf("ALTER PUBLICATION %s DROP TABLE %s", pubName, p.(string))
+		query := fmt.Sprintf("ALTER PUBLICATION %s DROP TABLE %s", pubName, quoteTableName(p.(string)))
 		queries = append(queries, query)
 	}
 
@@ -205,12 +205,12 @@ func setPubParams(txn *sql.Tx, d *schema.ResourceData, pubViaRootEnabled bool) e
 	paramAlterTemplate := "ALTER PUBLICATION %s %s"
 	publicationParametersString, err := getPublicationParameters(d, pubViaRootEnabled)
 	if err != nil {
-		return fmt.Errorf("Error getting publication paramters: %w", err)
+		return fmt.Errorf("error getting publication parameters: %w", err)
 	}
 	if publicationParametersString != "" {
 		sql := fmt.Sprintf(paramAlterTemplate, pubName, publicationParametersString)
 		if _, err := txn.Exec(sql); err != nil {
-			return fmt.Errorf("Error updating publication paramters: %w", err)
+			return fmt.Errorf("error updating publication parameters: %w", err)
 		}
 	}
 	return nil
@@ -243,14 +243,14 @@ func resourcePostgreSQLPublicationCreate(db *DBConnection, d *schema.ResourceDat
 	sql := fmt.Sprintf("CREATE PUBLICATION %s %s %s", name, tables, publicationParameters)
 
 	if _, err := txn.Exec(sql); err != nil {
-		return fmt.Errorf("Error creating Publication: %w", err)
+		return fmt.Errorf("error creating Publication: %w", err)
 	}
 	if err := setPubOwner(txn, d); err != nil {
 		return fmt.Errorf("could not set publication owner during creation: %w", err)
 	}
 
 	if err = txn.Commit(); err != nil {
-		return fmt.Errorf("Error creating Publication: %w", err)
+		return fmt.Errorf("error creating Publication: %w", err)
 	}
 
 	d.SetId(generatePublicationID(d, databaseName))
@@ -325,7 +325,7 @@ func resourcePostgreSQLPublicationReadImpl(db *DBConnection, d *schema.ResourceD
 	var puballtables, pubinsert, pubupdate, pubdelete, pubtruncate, pubviaroot bool
 	var pubowner string
 	columns := []string{"puballtables", "pubinsert", "pubupdate", "pubdelete", "r.rolname as pubownername"}
-	values := []interface{}{
+	values := []any{
 		&puballtables,
 		&pubinsert,
 		&pubupdate,
@@ -351,7 +351,7 @@ func resourcePostgreSQLPublicationReadImpl(db *DBConnection, d *schema.ResourceD
 		d.SetId("")
 		return nil
 	case err != nil:
-		return fmt.Errorf("Error reading publication info: %w", err)
+		return fmt.Errorf("error reading publication info: %w", err)
 	}
 
 	query = `SELECT CONCAT(schemaname,'.',tablename) as fulltablename ` +
@@ -362,7 +362,11 @@ func resourcePostgreSQLPublicationReadImpl(db *DBConnection, d *schema.ResourceD
 	if err != nil {
 		return fmt.Errorf("could not get publication tables: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if err := rows.Close(); err != nil {
+			log.Printf("error closing rows: %v", err)
+		}
+	}()
 
 	for rows.Next() {
 		var table string
@@ -372,13 +376,10 @@ func resourcePostgreSQLPublicationReadImpl(db *DBConnection, d *schema.ResourceD
 		}
 		tables = append(tables, table)
 	}
-
-	switch {
-	case err == sql.ErrNoRows:
-		log.Printf("[WARN] No PostgreSQL tables found for Publication %s", PublicationName)
-	case err != nil:
-		return fmt.Errorf("Error reading Publication tables: %w", err)
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("got rows.Err: %w", err)
 	}
+
 	if pubinsert {
 		publishParams = append(publishParams, "insert")
 	}
@@ -400,7 +401,7 @@ func resourcePostgreSQLPublicationReadImpl(db *DBConnection, d *schema.ResourceD
 	d.Set(pubAllTablesAttr, puballtables)
 	d.Set(pubPublishAttr, publishParams)
 	if sliceContainsStr(columns, "pubviaroot") {
-		d.Set(pubPublisViaPartitionRoothAttr, pubviaroot)
+		d.Set(pubPublishViaPartitionRootAttr, pubviaroot)
 	}
 	return nil
 }
@@ -432,7 +433,7 @@ func resourcePostgreSQLPublicationDelete(db *DBConnection, d *schema.ResourceDat
 	}
 
 	if err = txn.Commit(); err != nil {
-		return fmt.Errorf("Error deleting Publication: %w", err)
+		return fmt.Errorf("error deleting Publication: %w", err)
 	}
 	d.SetId("")
 
@@ -449,7 +450,7 @@ func getDatabaseForPublication(d *schema.ResourceData, databaseName string) stri
 
 func getTablesForPublication(d *schema.ResourceData) (string, error) {
 	var tablesString string
-	tables, ok := d.GetOk(pubTablesAttr)
+	setTables, ok := d.GetOk(pubTablesAttr)
 	isAllTables, isAllOk := d.GetOk(pubAllTablesAttr)
 
 	if isAllOk {
@@ -458,12 +459,13 @@ func getTablesForPublication(d *schema.ResourceData) (string, error) {
 		}
 	}
 	if ok {
+		tables := setTables.(*schema.Set).List()
 		var tlist []string
-		if elem, ok := isUniqueArr(tables.([]interface{})); !ok {
+		if elem, ok := isUniqueArr(tables); !ok {
 			return tablesString, fmt.Errorf("'%s' is duplicated for attribute `%s`", elem.(string), pubTablesAttr)
 		}
-		for _, t := range tables.([]interface{}) {
-			tlist = append(tlist, t.(string))
+		for _, t := range tables {
+			tlist = append(tlist, quoteTableName(t.(string)))
 		}
 		tablesString = fmt.Sprintf("FOR TABLE %s", strings.Join(tlist, ", "))
 	}
@@ -471,7 +473,7 @@ func getTablesForPublication(d *schema.ResourceData) (string, error) {
 	return tablesString, nil
 }
 
-func validatedPublicationPublishParams(paramList []interface{}) ([]string, error) {
+func validatedPublicationPublishParams(paramList []any) ([]string, error) {
 	var attrs []string
 	if elem, ok := isUniqueArr(paramList); !ok {
 		return make([]string, 0), fmt.Errorf("'%s' is duplicated for attribute `%s`", elem.(string), pubTablesAttr)
@@ -489,11 +491,11 @@ func validatedPublicationPublishParams(paramList []interface{}) ([]string, error
 }
 
 func getPublicationParameters(d *schema.ResourceData, pubViaRootEnabled bool) (string, error) {
-	parmeterSQLTemplate := ""
+	parameterSQLTemplate := ""
 	returnValue := ""
 	pubParams := make(map[string]string, 2)
 	if d.IsNewResource() {
-		if v, ok := d.GetOk(pubPublisViaPartitionRoothAttr); ok {
+		if v, ok := d.GetOk(pubPublishViaPartitionRootAttr); ok {
 			if !pubViaRootEnabled {
 				return "", fmt.Errorf(
 					"publish_via_partition_root attribute is supported only for postgres version 13 and above",
@@ -503,36 +505,36 @@ func getPublicationParameters(d *schema.ResourceData, pubViaRootEnabled bool) (s
 		}
 
 		if v, ok := d.GetOk(pubPublishAttr); ok {
-			if paramsList, err := validatedPublicationPublishParams(v.([]interface{})); err != nil {
+			if paramsList, err := validatedPublicationPublishParams(v.([]any)); err != nil {
 				return "", err
 			} else {
 				pubParams["publish"] = fmt.Sprintf("'%s'", strings.Join(paramsList, ", "))
 			}
 		}
 
-		parmeterSQLTemplate = "WITH (%s)"
+		parameterSQLTemplate = "WITH (%s)"
 
 	} else {
 
-		if d.HasChange(pubPublisViaPartitionRoothAttr) {
+		if d.HasChange(pubPublishViaPartitionRootAttr) {
 			if !pubViaRootEnabled {
 				return "", fmt.Errorf(
 					"publish_via_partition_root attribute is supported only for postgres version 13 and above",
 				)
 			}
-			_, nraw := d.GetChange(pubPublisViaPartitionRoothAttr)
+			_, nraw := d.GetChange(pubPublishViaPartitionRootAttr)
 			pubParams["publish_via_partition_root"] = fmt.Sprintf("%v", nraw.(bool))
 		}
 
 		if d.HasChange(pubPublishAttr) {
 			_, nraw := d.GetChange(pubPublishAttr)
-			if paramsList, err := validatedPublicationPublishParams(nraw.([]interface{})); err != nil {
+			if paramsList, err := validatedPublicationPublishParams(nraw.([]any)); err != nil {
 				return "", err
 			} else {
 				pubParams["publish"] = fmt.Sprintf("'%s'", strings.Join(paramsList, ", "))
 			}
 		}
-		parmeterSQLTemplate = "SET (%s)"
+		parameterSQLTemplate = "SET (%s)"
 
 	}
 	var paramsList []string
@@ -540,7 +542,7 @@ func getPublicationParameters(d *schema.ResourceData, pubViaRootEnabled bool) (s
 		paramsList = append(paramsList, fmt.Sprintf("%s = %s", k, v))
 	}
 	if len(paramsList) > 0 {
-		returnValue = fmt.Sprintf(parmeterSQLTemplate, strings.Join(paramsList, ","))
+		returnValue = fmt.Sprintf(parameterSQLTemplate, strings.Join(paramsList, ","))
 	}
 	return returnValue, nil
 }
@@ -563,7 +565,7 @@ func getDBPublicationName(d *schema.ResourceData, client *Client) (string, strin
 	if PublicationName == "" {
 		parsed := strings.Split(d.Id(), ".")
 		if len(parsed) != 2 {
-			return "", "", fmt.Errorf("Publication ID %s has not the expected format 'database.publication_name': %v", d.Id(), parsed)
+			return "", "", fmt.Errorf("publication ID %s has not the expected format 'database.publication_name': %v", d.Id(), parsed)
 		}
 		database = parsed[0]
 		PublicationName = parsed[1]

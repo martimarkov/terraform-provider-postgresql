@@ -4,14 +4,15 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/lib/pq"
 )
 
-func PGResourceFunc(fn func(*DBConnection, *schema.ResourceData) error) func(*schema.ResourceData, interface{}) error {
-	return func(d *schema.ResourceData, meta interface{}) error {
+func PGResourceFunc(fn func(*DBConnection, *schema.ResourceData) error) func(*schema.ResourceData, any) error {
+	return func(d *schema.ResourceData, meta any) error {
 		client := meta.(*Client)
 
 		db, err := client.Connect()
@@ -23,8 +24,8 @@ func PGResourceFunc(fn func(*DBConnection, *schema.ResourceData) error) func(*sc
 	}
 }
 
-func PGResourceExistsFunc(fn func(*DBConnection, *schema.ResourceData) (bool, error)) func(*schema.ResourceData, interface{}) (bool, error) {
-	return func(d *schema.ResourceData, meta interface{}) (bool, error) {
+func PGResourceExistsFunc(fn func(*DBConnection, *schema.ResourceData) (bool, error)) func(*schema.ResourceData, any) (bool, error) {
+	return func(d *schema.ResourceData, meta any) (bool, error) {
 		client := meta.(*Client)
 
 		db, err := client.Connect()
@@ -38,9 +39,9 @@ func PGResourceExistsFunc(fn func(*DBConnection, *schema.ResourceData) (bool, er
 
 // QueryAble is a DB connection (sql.DB/Tx)
 type QueryAble interface {
-	Exec(query string, args ...interface{}) (sql.Result, error)
-	Query(query string, args ...interface{}) (*sql.Rows, error)
-	QueryRow(query string, args ...interface{}) *sql.Row
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
 }
 
 // pqQuoteLiteral returns a string literal safe for inclusion in a PostgreSQL
@@ -48,18 +49,32 @@ type QueryAble interface {
 // single quotes in SQL (i.e. fmt.Sprintf(`'%s'`, pqQuoteLiteral("str"))).  See
 // quote_literal_internal() in postgresql/backend/utils/adt/quote.c:77.
 func pqQuoteLiteral(in string) string {
-	in = strings.Replace(in, `\`, `\\`, -1)
-	in = strings.Replace(in, `'`, `''`, -1)
+	in = strings.ReplaceAll(in, `\`, `\\`)
+	in = strings.ReplaceAll(in, `'`, `''`)
 	return in
 }
 
 func isMemberOfRole(db QueryAble, role, member string) (bool, error) {
 	var _rez int
+	setOption := true
+
 	err := db.QueryRow(
-		"SELECT 1 FROM pg_auth_members WHERE pg_get_userbyid(roleid) = $1 AND pg_get_userbyid(member) = $2",
-		role, member,
+		"SELECT 1 FROM information_schema.columns WHERE table_name='pg_auth_members' AND column_name = 'set_option'",
 	).Scan(&_rez)
 
+	switch {
+	case err == sql.ErrNoRows:
+		setOption = false
+	case err != nil:
+		return false, fmt.Errorf("could not read setOption column: %w", err)
+	}
+
+	query := "SELECT 1 FROM pg_auth_members WHERE pg_get_userbyid(roleid) = $1 AND pg_get_userbyid(member) = $2"
+	if setOption {
+		query += " AND set_option"
+	}
+
+	err = db.QueryRow(query, role, member).Scan(&_rez)
 	switch {
 	case err == sql.ErrNoRows:
 		return false, nil
@@ -92,7 +107,7 @@ func grantRoleMembership(db QueryAble, role, member string) (bool, error) {
 
 	sql := fmt.Sprintf("GRANT %s TO %s", pq.QuoteIdentifier(role), pq.QuoteIdentifier(member))
 	if _, err := db.Exec(sql); err != nil {
-		return false, fmt.Errorf("Error granting role %s to %s: %w", role, member, err)
+		return false, fmt.Errorf("error granting role %s to %s: %w", role, member, err)
 	}
 	return true, nil
 }
@@ -116,7 +131,7 @@ func revokeRoleMembership(db QueryAble, role, member string) (bool, error) {
 
 	sql := fmt.Sprintf("REVOKE %s FROM %s", pq.QuoteIdentifier(role), pq.QuoteIdentifier(member))
 	if _, err := db.Exec(sql); err != nil {
-		return false, fmt.Errorf("Error revoking role %s from %s: %w", role, member, err)
+		return false, fmt.Errorf("error revoking role %s from %s: %w", role, member, err)
 	}
 	return true, nil
 }
@@ -164,7 +179,7 @@ func withRolesGranted(txn *sql.Tx, roles []string, fn func() error) error {
 		// in order to manipulate its objects/privileges.
 		// But PostgreSQL prevents `foo` to be a member of the role `postgres`,
 		// and for `postgres` to be a member of the role `foo`, at the same time.
-		// In this case we will temporary revoke this privilege.
+		// In this case we will temporarily revoke this privilege.
 		// So, the following queries will happen (in the same transaction):
 		//  - REVOKE postgres FROM foo
 		//  - GRANT foo TO postgres
@@ -235,7 +250,7 @@ func sliceContainsStr(haystack []string, needle string) bool {
 // allowedPrivileges is the list of privileges allowed per object types in Postgres.
 // see: https://www.postgresql.org/docs/current/sql-grant.html
 var allowedPrivileges = map[string][]string{
-	"database":             {"ALL", "CREATE", "CONNECT", "TEMPORARY", "TEMP"},
+	"database":             {"ALL", "CREATE", "CONNECT", "TEMPORARY"},
 	"table":                {"ALL", "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"},
 	"sequence":             {"ALL", "USAGE", "SELECT", "UPDATE"},
 	"schema":               {"ALL", "CREATE", "USAGE"},
@@ -245,6 +260,7 @@ var allowedPrivileges = map[string][]string{
 	"type":                 {"ALL", "USAGE"},
 	"foreign_data_wrapper": {"ALL", "USAGE"},
 	"foreign_server":       {"ALL", "USAGE"},
+	"column":               {"ALL", "SELECT", "INSERT", "UPDATE", "REFERENCES"},
 }
 
 // validatePrivileges checks that privileges to apply are allowed for this object type.
@@ -265,10 +281,42 @@ func validatePrivileges(d *schema.ResourceData) error {
 	return nil
 }
 
+func resourcePrivilegesEqual(granted *schema.Set, d *schema.ResourceData) bool {
+	objectType := d.Get("object_type").(string)
+	wanted := d.Get("privileges").(*schema.Set)
+
+	if granted.Equal(wanted) {
+		return true
+	}
+
+	if !wanted.Contains("ALL") {
+		return false
+	}
+
+	// implicit check: e.g. for object_type schema -> ALL == ["CREATE", "USAGE"]
+	log.Printf("The wanted privilege is 'ALL'. therefore, we will check if the current privileges are ALL implicitly")
+	implicits := []any{}
+	for _, p := range allowedPrivileges[objectType] {
+		if p != "ALL" {
+			implicits = append(implicits, p)
+		}
+	}
+	wantedSet := schema.NewSet(schema.HashString, implicits)
+	return granted.Equal(wantedSet)
+}
+
 func pgArrayToSet(arr pq.ByteaArray) *schema.Set {
-	s := make([]interface{}, len(arr))
+	s := make([]any, len(arr))
 	for i, v := range arr {
 		s[i] = string(v)
+	}
+	return schema.NewSet(schema.HashString, s)
+}
+
+func stringSliceToSet(slice []string) *schema.Set {
+	s := make([]any, len(slice))
+	for i, v := range slice {
+		s[i] = v
 	}
 	return schema.NewSet(schema.HashString, s)
 }
@@ -300,6 +348,22 @@ func setToPgIdentList(schema string, idents *schema.Set) string {
 			"%s.%s",
 			pq.QuoteIdentifier(schema), quoteIdentifyIdent(ident.(string)),
 		)
+	}
+	return strings.Join(quotedIdents, ",")
+}
+
+func setToPgIdentListWithoutSchema(idents *schema.Set) string {
+	quotedIdents := make([]string, idents.Len())
+	for i, ident := range idents.List() {
+		quotedIdents[i] = pq.QuoteIdentifier(ident.(string))
+	}
+	return strings.Join(quotedIdents, ",")
+}
+
+func setToPgIdentSimpleList(idents *schema.Set) string {
+	quotedIdents := make([]string, idents.Len())
+	for i, ident := range idents.List() {
+		quotedIdents[i] = ident.(string)
 	}
 	return strings.Join(quotedIdents, ",")
 }
@@ -394,15 +458,24 @@ func getDatabase(d *schema.ResourceData, databaseName string) string {
 }
 
 func getDatabaseOwner(db QueryAble, database string) (string, error) {
-	query := `
+	dbQueryString := "$1"
+	dbQueryValues := []any{database}
+
+	// Empty means current DB
+	if database == "" {
+		dbQueryString = "current_database()"
+		dbQueryValues = []any{}
+
+	}
+	query := fmt.Sprintf(`
 SELECT rolname
   FROM pg_database
   JOIN pg_roles ON datdba = pg_roles.oid
-  WHERE datname = $1
-`
+  WHERE datname = %s
+`, dbQueryString)
 	var owner string
 
-	err := db.QueryRow(query, database).Scan(&owner)
+	err := db.QueryRow(query, dbQueryValues...).Scan(&owner)
 	switch {
 	case err == sql.ErrNoRows:
 		return "", fmt.Errorf("could not find database '%s' while looking for owner", database)
@@ -453,6 +526,22 @@ func getTablesOwner(db QueryAble, schemaName string) ([]string, error) {
 	return owners, nil
 }
 
+func resolveOwners(db QueryAble, owners []string) ([]string, error) {
+	resolvedOwners := []string{}
+	for _, owner := range owners {
+		if owner == "pg_database_owner" {
+			var err error
+			owner, err = getDatabaseOwner(db, "")
+			if err != nil {
+				return nil, err
+			}
+		}
+		resolvedOwners = append(resolvedOwners, owner)
+	}
+
+	return resolvedOwners, nil
+}
+
 func isSuperuser(db QueryAble, role string) (bool, error) {
 	var superuser bool
 
@@ -465,12 +554,12 @@ func isSuperuser(db QueryAble, role string) (bool, error) {
 
 const publicRole = "public"
 
-func getRoleOID(db QueryAble, role string) (int, error) {
+func getRoleOID(db QueryAble, role string) (uint32, error) {
 	if role == publicRole {
 		return 0, nil
 	}
 
-	var oid int
+	var oid uint32
 	if err := db.QueryRow("SELECT oid FROM pg_roles WHERE rolname = $1", role).Scan(&oid); err != nil {
 		return 0, fmt.Errorf("could not find oid for role %s: %w", role, err)
 	}
@@ -497,8 +586,21 @@ func pgLockRole(txn *sql.Tx, role string) error {
 	return nil
 }
 
-func arrayDifference(a, b []interface{}) (diff []interface{}) {
-	m := make(map[interface{}]bool)
+// Lock a database and all his members to avoid concurrent updates on some resources
+func pgLockDatabase(txn *sql.Tx, database string) error {
+	// Disable statement timeout for this connection otherwise the lock could fail
+	if _, err := txn.Exec("SET statement_timeout = 0"); err != nil {
+		return fmt.Errorf("could not disable statement_timeout: %w", err)
+	}
+	if _, err := txn.Exec("SELECT pg_advisory_xact_lock(oid::bigint) FROM pg_database WHERE datname = $1", database); err != nil {
+		return fmt.Errorf("could not get advisory lock for database %s: %w", database, err)
+	}
+
+	return nil
+}
+
+func arrayDifference(a, b []any) (diff []any) {
+	m := make(map[any]bool)
 
 	for _, item := range b {
 		m[item] = true
@@ -512,8 +614,8 @@ func arrayDifference(a, b []interface{}) (diff []interface{}) {
 	return
 }
 
-func isUniqueArr(arr []interface{}) (interface{}, bool) {
-	keys := make(map[interface{}]bool, len(arr))
+func isUniqueArr(arr []any) (any, bool) {
+	keys := make(map[any]bool, len(arr))
 	for _, entry := range arr {
 		if _, value := keys[entry]; value {
 			return entry, false
@@ -521,4 +623,37 @@ func isUniqueArr(arr []interface{}) (interface{}, bool) {
 		keys[entry] = true
 	}
 	return nil, true
+}
+
+func findStringSubmatchMap(expression string, text string) map[string]string {
+
+	r := regexp.MustCompile(expression)
+
+	parts := r.FindStringSubmatch(text)
+
+	paramsMap := make(map[string]string)
+	for i, name := range r.SubexpNames() {
+		if i > 0 && i <= len(parts) {
+			paramsMap[name] = parts[i]
+		}
+	}
+
+	return paramsMap
+}
+
+func defaultDiffSuppressFunc(k, old, new string, d *schema.ResourceData) bool {
+	return old == new
+}
+
+// quoteTable can quote a table name with or without a schema prefix
+// Example:
+//
+//	my_table -> "my_table"
+//	public.my_table -> "public"."my_table"
+func quoteTableName(tableName string) string {
+	parts := strings.Split(tableName, ".")
+	for i := range parts {
+		parts[i] = pq.QuoteIdentifier(parts[i])
+	}
+	return strings.Join(parts, ".")
 }
